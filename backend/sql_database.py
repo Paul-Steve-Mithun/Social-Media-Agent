@@ -9,8 +9,32 @@ engine: AsyncEngine | None = None
 AsyncSessionLocal: async_sessionmaker[AsyncSession] | None = None
 
 
+async def _ensure_database_exists() -> None:
+    """Connect to MySQL without specifying a DB and create the database if it doesn't exist."""
+    password = settings.mysql_password or ""
+    no_db_url = (
+        f"mysql+asyncmy://{settings.mysql_user}:{password}"
+        f"@{settings.mysql_host}:{settings.mysql_port}"
+    )
+    temp_engine = create_async_engine(no_db_url, echo=False)
+    try:
+        async with temp_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    f"CREATE DATABASE IF NOT EXISTS `{settings.mysql_db}` "
+                    f"CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                )
+            )
+    finally:
+        await temp_engine.dispose()
+
+
 async def connect_to_sql() -> None:
     global engine, AsyncSessionLocal
+
+    # Auto-create DB if it doesn't exist
+    await _ensure_database_exists()
+
     if engine is None:
         engine = create_async_engine(
             settings.sqlalchemy_async_url,
