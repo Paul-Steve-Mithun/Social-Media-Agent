@@ -1,0 +1,246 @@
+Database Queries Reference (MongoDB and MySQL)
+
+This document lists the database interactions used across the backend, summarizing what crud.py and database.py do in both MongoDB and MySQL (SQLAlchemy) modes. The app supports two backends behind the feature flag USE_SQL (settings.use_sql).
+
+- When USE_SQL=false → MongoDB via Motor/PyMongo using helpers in database.py.
+- When USE_SQL=true → MySQL via SQLAlchemy async engine defined in sql_database.py and ORM models in orm_models.py. Table names use the alfred_ prefix.
+
+Connections
+- Mongo
+  - database.py#get_database() → returns db.client[settings.database_name]
+  - database.py#connect_to_mongo() / close_mongo_connection() for lifecycle
+- MySQL (SQLAlchemy)
+  - sql_database.py#engine, AsyncSessionLocal, Base
+  - sql_database.py#connect_to_sql() / close_sql_connection()
+
+Tables (SQL mode)
+- alfred_users
+- alfred_content
+- alfred_linkedin_connections
+- alfred_x_connections
+- alfred_facebook_connections
+- alfred_scheduled_posts
+- alfred_chat_sessions
+- alfred_chat_messages
+
+Below each section shows the Mongo operation and the SQL equivalent (raw SQL for clarity). The live code uses SQLAlchemy ORM under the hood when USE_SQL=true.
+
+---
+Users
+Create user
+- Mongo:
+  - db.users.find_one({ email }) (exists check)
+  - db.users.insert_one({ email, name, profile_picture, password, created_at, updated_at, is_active })
+- SQL (conceptual):
+  SELECT 1 FROM alfred_users WHERE email = :email;
+  INSERT INTO alfred_users (email, name, profile_picture, password, is_active)
+  VALUES (:email, :name, :profile_picture, :password, TRUE);
+
+Get by email
+- Mongo: db.users.find_one({ email })
+- SQL: SELECT * FROM alfred_users WHERE email = :email;
+
+Authenticate user
+- Mongo: db.users.find_one({ _id: ObjectId(user.id) }) then verify password
+- SQL: SELECT * FROM alfred_users WHERE email = :email;
+
+Get by id
+- Mongo: db.users.find_one({ _id: ObjectId(user_id) })
+- SQL: SELECT * FROM alfred_users WHERE id = :id;
+
+---
+Content
+Create content
+- Mongo:
+  db.content.insert_one({ user_id, prompt, platform, domain, content_text, hashtags, image_url, created_at, updated_at })
+- SQL:
+  INSERT INTO alfred_content (user_id, prompt, platform, domain, content_text, hashtags, image_url)
+  VALUES (:user_id, :prompt, :platform, :domain, :content_text, :hashtags, :image_url);
+
+Get by id
+- Mongo: db.content.find_one({ _id: ObjectId(content_id) })
+- SQL: SELECT * FROM alfred_content WHERE id = :id;
+
+Get all by user
+- Mongo: db.content.find({ user_id }).sort("created_at", -1).limit(:limit)
+- SQL:
+  SELECT * FROM alfred_content
+  WHERE user_id = :user_id
+  ORDER BY created_at DESC
+  LIMIT :limit;
+
+Update content
+- Mongo: db.content.update_one({ _id: ObjectId(content_id) }, { $set: { content_text?, hashtags?, image_url?, updated_at } })
+- SQL:
+  UPDATE alfred_content
+  SET content_text = COALESCE(:content_text, content_text),
+      hashtags = COALESCE(:hashtags, hashtags),
+      image_url = COALESCE(:image_url, image_url)
+  WHERE id = :id;
+
+Delete content (owner)
+- Mongo: db.content.delete_one({ _id: ObjectId(content_id), user_id })
+- SQL: DELETE FROM alfred_content WHERE id = :id AND user_id = :user_id;
+
+---
+LinkedIn Connections
+Create connection
+- Mongo:
+  db.linkedin_connections.update_many({ user_id }, { $set: { is_active: false, updated_at } })
+  db.linkedin_connections.insert_one({ user_id, linkedin_user_id, access_token, token_expires_at, profile_data, is_active: true, created_at, updated_at })
+- SQL:
+  UPDATE alfred_linkedin_connections SET is_active = FALSE WHERE user_id = :user_id AND is_active = TRUE;
+  INSERT INTO alfred_linkedin_connections (user_id, linkedin_user_id, access_token, token_expires_at, profile_data, is_active)
+  VALUES (:user_id, :linkedin_user_id, :access_token, :token_expires_at, :profile_data, TRUE);
+
+Get active connection
+- Mongo: db.linkedin_connections.find_one({ user_id, is_active: true, token_expires_at: { $gt: now } })
+- SQL:
+  SELECT * FROM alfred_linkedin_connections
+  WHERE user_id = :user_id AND is_active = TRUE;
+  (Then validate token_expires_at > NOW() at UTC in app logic)
+
+Update token
+- Mongo: db.linkedin_connections.update_one({ _id }, { $set: { access_token, token_expires_at, updated_at } })
+- SQL:
+  UPDATE alfred_linkedin_connections
+  SET access_token = :access_token, token_expires_at = :token_expires_at
+  WHERE id = :id;
+
+Disconnect all for user
+- Mongo: db.linkedin_connections.update_many({ user_id }, { $set: { is_active: false, updated_at } })
+- SQL:
+  UPDATE alfred_linkedin_connections
+  SET is_active = FALSE
+  WHERE user_id = :user_id AND is_active = TRUE;
+
+---
+X (Twitter) Connections
+Get active connection
+- Mongo: db.x_connections.find_one({ user_id, is_active: true })
+- SQL:
+  SELECT * FROM alfred_x_connections
+  WHERE user_id = :user_id AND is_active = TRUE;
+  (Expiry validation done in app logic)
+
+Disconnect by id (endpoint path)
+- SQL:
+  SELECT * FROM alfred_x_connections WHERE id = :id AND user_id = :user_id;
+  UPDATE alfred_x_connections SET is_active = FALSE WHERE id = :id;
+- Mongo:
+  db.x_connections.find_one({ _id: ObjectId(id), user_id })
+  db.x_connections.update_one({ _id: ObjectId(id), user_id }, { $set: { is_active: false, updated_at } })
+
+---
+Facebook Connections
+Get active connection
+- Mongo: db.facebook_connections.find_one({ user_id, is_active: true, token_expires_at: { $gt: now } })
+- SQL:
+  SELECT * FROM alfred_facebook_connections
+  WHERE user_id = :user_id AND is_active = TRUE;
+  (Then validate token_expires_at > NOW() at UTC in app logic)
+
+Disconnect all for user
+- Mongo: db.facebook_connections.update_many({ user_id }, { $set: { is_active: false, updated_at } })
+- SQL:
+  UPDATE alfred_facebook_connections SET is_active = FALSE WHERE user_id = :user_id AND is_active = TRUE;
+
+---
+Scheduled Posts (direct publishing records and future schedules)
+Note: In SQL mode, scheduling and processing should be done through ScheduledPostCRUD and platform schedulers; Mongo paths remain for legacy use.
+
+Create scheduled post (generic CRUD)
+- Mongo: db.scheduled_posts.insert_one(doc)
+- SQL (conceptual helper):
+  INSERT INTO alfred_scheduled_posts (content_id, user_id, platform, scheduled_time, status, content_text, hashtags, image_url)
+  VALUES (:content_id, :user_id, :platform, :scheduled_time, 'pending', :content_text, :hashtags, :image_url);
+
+Get due posts (by platform)
+- Mongo:
+  db.scheduled_posts.find({ platform, status: 'pending', scheduled_time: { $lte: now } }).sort('scheduled_time', 1).limit(:limit)
+- SQL:
+  SELECT * FROM alfred_scheduled_posts
+  WHERE platform = :platform AND status = 'pending' AND scheduled_time <= :now
+  ORDER BY scheduled_time ASC
+  LIMIT :limit;
+
+Update status / reschedule / cancel
+- Mongo:
+  db.scheduled_posts.update_one({ _id, user_id, status: 'pending' }, { $set: { status, updated_at, ... } })
+- SQL:
+  UPDATE alfred_scheduled_posts
+  SET status = :status, updated_at = NOW()
+  WHERE id = :id AND user_id = :user_id AND status = 'pending';
+
+---
+Chat Sessions and Messages
+Create session
+- Mongo: db.chat_sessions.insert_one({ user_id, title, created_at, updated_at, is_active, context })
+- SQL:
+  INSERT INTO alfred_chat_sessions (user_id, title, is_active, context)
+  VALUES (:user_id, :title, TRUE, :context);
+
+Get session by id
+- Mongo: db.chat_sessions.find_one({ _id: ObjectId(session_id) })
+- SQL: SELECT * FROM alfred_chat_sessions WHERE id = :id;
+
+Get user sessions (active)
+- Mongo: db.chat_sessions.find({ user_id, is_active: true }).sort('updated_at', -1).limit(:limit)
+- SQL:
+  SELECT * FROM alfred_chat_sessions
+  WHERE user_id = :user_id AND is_active = TRUE
+  ORDER BY updated_at DESC
+  LIMIT :limit;
+
+Update session
+- Mongo: db.chat_sessions.update_one({ _id }, { $set: { title?, context?, updated_at } })
+- SQL:
+  UPDATE alfred_chat_sessions
+  SET title = COALESCE(:title, title), context = COALESCE(:context, context)
+  WHERE id = :id;
+
+Soft-delete session (set inactive)
+- Mongo: db.chat_sessions.update_one({ _id, user_id }, { $set: { is_active: false, updated_at } })
+- SQL:
+  UPDATE alfred_chat_sessions SET is_active = FALSE WHERE id = :id AND user_id = :user_id;
+
+Add message
+- Mongo:
+  db.chat_messages.insert_one({ session_id, type, content, metadata, timestamp })
+  db.chat_sessions.update_one({ _id: session_id }, { $set: { updated_at } })
+- SQL:
+  INSERT INTO alfred_chat_messages (session_id, type, content, metadata)
+  VALUES (:session_id, :type, :content, :metadata);
+  -- bump session updated_at
+  UPDATE alfred_chat_sessions SET updated_at = updated_at WHERE id = :session_id;
+
+Get messages for session
+- Mongo: db.chat_messages.find({ session_id }).sort('timestamp', 1).limit(:limit)
+- SQL:
+  SELECT * FROM alfred_chat_messages
+  WHERE session_id = :session_id
+  ORDER BY timestamp ASC
+  LIMIT :limit;
+
+Get recent messages (context)
+- Mongo: db.chat_messages.find({ session_id }).sort('timestamp', -1).limit(:limit)
+- SQL:
+  SELECT * FROM alfred_chat_messages
+  WHERE session_id = :session_id
+  ORDER BY timestamp DESC
+  LIMIT :limit;
+
+---
+Notes on Timezones
+- All DB timestamps should be stored in UTC.
+- UI displays in IST (Asia/Kolkata) by adding +05:30.
+- Comparisons in code normalize both sides to UTC to avoid naive/aware errors.
+
+Health and Connectivity
+- /health/sql (when USE_SQL=true) runs SELECT 1 via sqlalchemy.text("SELECT 1") to check connectivity.
+
+Publish endpoints (direct post records)
+- In SQL mode, we skip Mongo tracking documents for direct posts and return success JSON with post_url.
+- In Mongo mode, we insert a document into scheduled_posts to track direct posts with status: 'published' and post_type: 'direct'.
+
+(End)
